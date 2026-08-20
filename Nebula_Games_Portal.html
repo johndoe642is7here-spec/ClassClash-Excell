@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Nebula Games Portal</title>
+  
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  
+  <!-- Import Maps to load React and Firebase directly in the browser -->
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.2.0",
+        "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+        "lucide-react": "https://esm.sh/lucide-react@0.292.0",
+        "firebase/app": "https://www.gstatic.com/firebasejs/10.7.1/firebase-app.js",
+        "firebase/auth": "https://www.gstatic.com/firebasejs/10.7.1/firebase-auth.js",
+        "firebase/firestore": "https://www.gstatic.com/firebasejs/10.7.1/firebase-firestore.js"
+      }
+    }
+  </script>
+  
+  <!-- Babel standalone to compile JSX -->
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-200 font-sans">
+  
+  <div id="root"></div>
+
+  <script type="text/babel" data-type="module">
+    import React, { useState, useEffect } from 'react';
+    import { createRoot } from 'react-dom/client';
+    import { initializeApp } from 'firebase/app';
+    import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+    import { getFirestore, collection, doc, setDoc, deleteDoc, onSnapshot } from 'firebase/firestore';
+    import { Gamepad2, ShieldAlert, Users, LayoutDashboard, Plus, Trash2, Ban, ShieldCheck, ExternalLink, Play, X, Shield, AlertTriangle, Lock, KeyRound, UserCircle, Edit2, Circle } from 'lucide-react';
+
+    // ==========================================
+    // CONFIGURATION
+    // ==========================================
+    const CREATOR_PASSWORD = "nebula-creator";
+    const ACTIVE_THRESHOLD_MS = 2 * 60 * 1000; 
+
+    // --- Firebase Config ---
+    const firebaseConfig = {
+      apiKey: "AIzaSyBihD86BV3E7L4A6ilsEcGtYt5I5xfpEK0",
+      authDomain: "game-hub-e81f0.firebaseapp.com",
+      projectId: "game-hub-e81f0",
+      storageBucket: "game-hub-e81f0.firebasestorage.app",
+      messagingSenderId: "7335729405",
+      appId: "1:7335729405:web:f77e83a94de87d882fc694",
+      measurementId: "G-EZ4CF3L3CB"
+    };
+    
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+    const appId = firebaseConfig.projectId;
+
+    // Helper: Ensure 1 unique persistent user ID per browser/device
+    const getDeviceId = () => {
+      let devId = localStorage.getItem('nebula_portal_device_id');
+      if (!devId) {
+        devId = 'dev_' + Math.random().toString(36).substring(2, 11) + Date.now().toString(36);
+        localStorage.setItem('nebula_portal_device_id', devId);
+      }
+      return devId;
+    };
+
+    const deviceId = getDeviceId();
+
+    const getGamesRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'portal_games');
+    const getUsersRef = () => collection(db, 'artifacts', appId, 'public', 'data', 'portal_users');
+    const getGameDoc = (id) => doc(db, 'artifacts', appId, 'public', 'data', 'portal_games', id);
+    const getUserDoc = (id) => doc(db, 'artifacts', appId, 'public', 'data', 'portal_users', id);
+
+    function App() {
+      const [user, setUser] = useState(null);
+      const [userProfile, setUserProfile] = useState(null);
+      const [allUsers, setAllUsers] = useState([]);
+      const [games, setGames] = useState([]);
+      const [loading, setLoading] = useState(true);
+      
+      const [currentView, setCurrentView] = useState('home');
+      const [playingGame, setPlayingGame] = useState(null);
+      
+      const [showPasswordModal, setShowPasswordModal] = useState(false);
+      const [passwordInput, setPasswordInput] = useState('');
+      const [passwordError, setPasswordError] = useState('');
+      
+      const [showProfileModal, setShowProfileModal] = useState(false);
+      const [nameInput, setNameInput] = useState('');
+
+      const isCreator = userProfile?.role === 'creator';
+      const isAdmin = userProfile?.role === 'admin' || isCreator;
+
+      // Authentication
+      useEffect(() => {
+        const initAuth = async () => {
+          try {
+            await signInAnonymously(auth);
+          } catch (error) {
+            console.error("Auth error:", error);
+          }
+        };
+        initAuth();
+
+        const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+          setUser(currentUser);
+          if (!currentUser) setLoading(false);
+        });
+        return () => unsubscribe();
+      }, []);
+
+      // Database Sync using local persistent deviceId
+      useEffect(() => {
+        if (!user) return;
+
+        let unsubGames, unsubUsers;
+
+        try {
+          unsubGames = onSnapshot(getGamesRef(), (snapshot) => {
+            const gamesData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setGames(gamesData.sort((a, b) => b.createdAt - a.createdAt));
+          }, (err) => console.error("Games fetch error:", err));
+
+          unsubUsers = onSnapshot(getUsersRef(), (snapshot) => {
+            const usersData = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+            setAllUsers(usersData);
+            
+            // Match against persistent deviceId
+            const profile = usersData.find(u => u.id === deviceId);
+            
+            if (profile) {
+              setUserProfile(profile);
+              if (currentView === 'admin' && profile.role === 'user') {
+                setCurrentView('home');
+              }
+              setLoading(false);
+            } else {
+              // Create persistent single account for this browser
+              const defaultName = `Player-${deviceId.substring(4, 8).toUpperCase()}`;
+              const newProfile = {
+                id: deviceId,
+                role: 'user', 
+                isBanned: false,
+                createdAt: Date.now(),
+                lastSeen: Date.now(),
+                displayName: defaultName
+              };
+              setDoc(getUserDoc(deviceId), newProfile)
+                .then(() => {
+                  setUserProfile(newProfile);
+                  setLoading(false);
+                })
+                .catch(err => console.error("Error creating profile:", err));
+            }
+          }, (err) => console.error("Users fetch error:", err));
+
+        } catch (error) {
+          console.error("Snapshot setup error:", error);
+          setLoading(false);
+        }
+
+        const updatePresence = () => {
+          setDoc(getUserDoc(deviceId), { lastSeen: Date.now() }, { merge: true })
+            .catch(err => console.error("Heartbeat error:", err));
+        };
+        updatePresence(); 
+        const heartbeatId = setInterval(updatePresence, 30000);
+
+        return () => {
+          if (unsubGames) unsubGames();
+          if (unsubUsers) unsubUsers();
+          clearInterval(heartbeatId);
+        };
+      }, [user, currentView]);
+
+      const handleCreatorLogin = async (e) => {
+        e.preventDefault();
+        if (passwordInput === CREATOR_PASSWORD) {
+          try {
+            await setDoc(getUserDoc(deviceId), { role: 'creator' }, { merge: true });
+            setShowPasswordModal(false);
+            setPasswordInput('');
+            setPasswordError('');
+          } catch (err) {
+            setPasswordError("Database error occurred.");
+          }
+        } else {
+          setPasswordError("Incorrect password.");
+        }
+      };
+
+      const handleUpdateName = async (e) => {
+        e.preventDefault();
+        if (!nameInput.trim()) return;
+        try {
+          await setDoc(getUserDoc(deviceId), { displayName: nameInput.trim() }, { merge: true });
+          setShowProfileModal(false);
+        } catch (err) {
+          console.error("Failed to update name", err);
+        }
+      };
+
+      if (loading) {
+        return (
+          <div className="min-h-screen bg-slate-950 flex items-center justify-center">
+            <div className="text-emerald-400 animate-pulse flex flex-col items-center">
+              <Gamepad2 size={48} className="mb-4" />
+              <p className="text-xl font-semibold">Loading Portal...</p>
+            </div>
+          </div>
+        );
+      }
+
+      if (userProfile?.isBanned) {
+        return (
+          <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-4">
+            <div className="bg-red-950/50 border border-red-500/50 p-8 rounded-2xl max-w-md w-full text-center space-y-4">
+              <Ban size={64} className="text-red-500 mx-auto" />
+              <h1 className="text-2xl font-bold text-red-400">Account Banned</h1>
+              <p className="text-slate-300">Your access to this portal has been revoked.</p>
+              <p className="text-xs text-slate-500 font-mono mt-4">ID: {deviceId}</p>
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <div className="min-h-screen bg-slate-950 text-slate-200 font-sans">
+          <nav className="bg-slate-900 border-b border-slate-800 sticky top-0 z-40 shadow-md">
+            <div className="max-w-7xl mx-auto px-4 h-16 flex items-center justify-between">
+              <div 
+                className="flex items-center gap-2 cursor-pointer hover:text-emerald-400 transition-colors"
+                onClick={() => setCurrentView('home')}
+              >
+                <Gamepad2 className="text-emerald-500" size={28} />
+                <span className="text-xl font-bold tracking-tight text-white hidden sm:inline">
+                  Nebula<span className="text-emerald-500">Games</span>
+                </span>
+              </div>
+              
+              <div className="flex items-center gap-3 sm:gap-4">
+                {!isCreator && (
+                  <button 
+                    onClick={() => setShowPasswordModal(true)}
+                    className="p-2 text-slate-500 hover:text-emerald-400 hover:bg-slate-800 rounded-lg transition-all"
+                    title="Creator Login"
+                  >
+                    <Lock size={18} />
+                  </button>
+                )}
+
+                {isAdmin && (
+                  <button 
+                    onClick={() => setCurrentView(currentView === 'admin' ? 'home' : 'admin')}
+                    className={`flex items-center gap-2 px-3 py-1.5 sm:px-4 sm:py-2 rounded-lg font-medium transition-all ${
+                      currentView === 'admin' 
+                        ? 'bg-emerald-500 text-white' 
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    <Shield size={18} />
+                    <span className="hidden sm:inline text-sm">{currentView === 'admin' ? 'Exit Panel' : 'Control Panel'}</span>
+                  </button>
+                )}
+
+                <div className="h-8 w-px bg-slate-700 mx-1 hidden sm:block"></div>
+
+                <button 
+                  onClick={() => {
+                    setNameInput(userProfile?.displayName || '');
+                    setShowProfileModal(true);
+                  }}
+                  className="flex items-center gap-2 hover:bg-slate-800 p-1.5 pr-3 rounded-xl transition-colors border border-transparent hover:border-slate-700"
+                >
+                  <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center">
+                    <UserCircle size={20} className="text-slate-400" />
+                  </div>
+                  <div className="flex flex-col items-start hidden sm:flex">
+                    <span className="text-sm font-bold text-white leading-tight">
+                      {userProfile?.displayName || 'Player'}
+                    </span>
+                    <span className={`text-[10px] font-bold uppercase tracking-wider leading-tight ${isCreator ? 'text-purple-400' : isAdmin ? 'text-emerald-400' : 'text-slate-500'}`}>
+                      {userProfile?.role || 'user'}
+                    </span>
+                  </div>
+                </button>
+              </div>
+            </div>
+          </nav>
+
+          <main className="max-w-7xl mx-auto px-4 py-8">
+            {currentView === 'home' ? (
+              <div className="flex flex-col lg:flex-row gap-8">
+                <div className="flex-1">
+                  <GameGrid 
+                    games={games} 
+                    onPlay={(game) => {
+                      if (game.type === 'link') {
+                        window.open(game.url, '_blank');
+                      } else {
+                        setPlayingGame(game);
+                      }
+                    }} 
+                  />
+                </div>
+                <div className="w-full lg:w-72 flex-shrink-0">
+                  <ActiveUsersSidebar users={allUsers} />
+                </div>
+              </div>
+            ) : isAdmin ? (
+              <AdminDashboard 
+                games={games} 
+                users={allUsers} 
+                currentUserProfile={userProfile}
+                isCreator={isCreator}
+              />
+            ) : null}
+          </main>
+
+          {showProfileModal && (
+            <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+              <div className="bg-slate-900 border border-slate-700 p-6 rounded-2xl max-w-sm w-full shadow-2xl relative">
+                <button 
+                  onClick={() => setShowProfileModal(false)}
+                  className="absolute top-4 right-4 text-slate-500 hover:text-white transition-colors"
+                >
+                  <X size={20} />
+                </button>
+                <div className="text-center mb-6">
+                  <div className="mx-auto w-12 h-12 bg-slate-800 text-slate-300 rounded-full flex items-center justify-center mb-4 border border-slate-700">
+                    <Edit2 size={24} />
+                  </div>
+                  <h2 className="text-xl font-bold text-white">Edit Profile</h2>
+                  <p className="text-sm text-slate-400 mt-1">Customize how others see you.</p>
+                </div>
+                <form onSubmit={handleUpdateName} className="space-y-4">
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-400 uppercase">Display Name</label>
+                    <input 
+                      type="text" 
+                      value={nameInput}
+                      onChange={(e) => setNameInput(e.target.value)}
+                      maxLength={20}
+                      placeholder="Enter name..."
+                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-4 py-3 text-white focus:outline-none focus:border-emerald-500 transition-colors"
+                      autoFocus
+                    />
+                  </div>
+                  <button 
+                    type="submit"
+                    disabled={!nameInput.trim()}
+                    className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white rounded-lg font-bold transition-colors shadow-lg shadow-emerald-500/20"
+                  >
+                    Save Changes
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {showPasswordModal && (
+            <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm">
+              <div className="bg-slate-900 border border-slate-700 p-6 rounded-2xl max-w-sm w-full shadow-2xl relative">
+                <button 
+                  onClick={() => {
+                    setShowPasswordModal(false);
+                    setPasswordError('');
+                    setPasswordInput('');
+                  }}
+                  className="absolute top-4 right-4 text-slate-500 hover:text-white transition-colors"
+                >
+                  <X size={20} />
+                </button>
+                
+                <div className="text-center mb-6">
+                  <div className="mx-auto w-12 h-12 bg-purple-500/20 text-purple-400 rounded-full flex items-center justify-center mb-4 border border-purple-500/30">
+                    <KeyRound size={24} />
+                  </div>
+                  <h2 className="text-xl font-bold text-white">Creator Access</h2>
+                  <p className="text-sm text-slate-400 mt-1">Enter the master password to gain full portal control.</p>
+                </div>
+
+                <form onSubmit={handleCreatorLogin} className="space-y-4">
+                  {passwordError && (
+                    <div className="text-sm text-red-400 bg-red-400/10 p-2 rounded text-center">
+                      {passwordError}
+                    </div>
+                  )}
+                  <input 
+                    type="password" 
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
+                    placeholder="Enter password..."
+                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-4 py-3 text-white text-center tracking-widest focus:outline-none focus:border-purple-500 transition-colors"
+                    autoFocus
+                  />
+                  <button 
+                    type="submit"
+                    className="w-full py-3 bg-purple-600 hover:bg-purple-500 text-white rounded-lg font-bold transition-colors shadow-lg shadow-purple-500/20"
+                  >
+                    Authenticate
+                  </button>
+                </form>
+              </div>
+            </div>
+          )}
+
+          {playingGame && (
+            <div className="fixed inset-0 bg-black/95 z-50 flex flex-col">
+              <div className="h-14 bg-slate-900 border-b border-slate-800 flex items-center justify-between px-4">
+                <h2 className="text-lg font-bold text-white flex items-center gap-2">
+                  <Gamepad2 size={20} className="text-emerald-500"/> 
+                  {playingGame.title}
+                </h2>
+                <div className="flex items-center gap-4">
+                   <a 
+                    href={playingGame.url} 
+                    target="_blank" 
+                    rel="noreferrer"
+                    className="text-slate-400 hover:text-white transition-colors flex items-center gap-1 text-sm"
+                  >
+                    <ExternalLink size={16} /> Open in new tab
+                  </a>
+                  <button 
+                    onClick={() => setPlayingGame(null)}
+                    className="p-2 bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white rounded-lg transition-colors"
+                  >
+                    <X size={20} />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 w-full bg-black relative">
+                 <iframe 
+                    src={playingGame.url}
+                    className="absolute inset-0 w-full h-full border-0"
+                    allow="fullscreen; autoplay; encrypted-media"
+                    title={playingGame.title}
+                  />
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    function ActiveUsersSidebar({ users }) {
+      const now = Date.now();
+      const activeUsers = users.filter(u => 
+        !u.isBanned && (now - u.lastSeen) < ACTIVE_THRESHOLD_MS
+      ).sort((a, b) => {
+        const rank = { creator: 3, admin: 2, user: 1 };
+        return rank[b.role] - rank[a.role];
+      });
+
+      return (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 sticky top-24">
+          <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
+            <Users className="text-blue-500" size={20} />
+            Active Players
+            <span className="ml-auto bg-slate-800 text-slate-300 text-xs py-0.5 px-2 rounded-full">
+              {activeUsers.length}
+            </span>
+          </h3>
+          
+          {activeUsers.length === 0 ? (
+            <div className="text-sm text-slate-500 text-center py-4">
+              It's quiet in here...
+            </div>
+          ) : (
+            <ul className="space-y-3">
+              {activeUsers.map(user => (
+                <li key={user.id} className="flex items-center gap-3 p-2 rounded-lg hover:bg-slate-800/50 transition-colors">
+                  <div className="relative">
+                    <div className="w-8 h-8 rounded-full bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-400">
+                      <UserCircle size={18} />
+                    </div>
+                    <div className="absolute -bottom-1 -right-1 bg-slate-900 rounded-full p-0.5">
+                      <Circle size={10} className="text-emerald-500 fill-emerald-500" />
+                    </div>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="text-sm font-bold text-slate-200 truncate">
+                      {user.displayName || `Player-${user.id.substring(4,8)}`}
+                    </p>
+                    <p className={`text-[10px] uppercase font-bold tracking-wider truncate ${
+                      user.role === 'creator' ? 'text-purple-400' : user.role === 'admin' ? 'text-emerald-400' : 'text-slate-500'
+                    }`}>
+                      {user.role}
+                    </p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      );
+    }
+
+    function GameGrid({ games, onPlay }) {
+      if (games.length === 0) {
+        return (
+          <div className="text-center py-20 bg-slate-900 border border-slate-800 rounded-2xl h-full flex flex-col justify-center">
+            <Gamepad2 size={64} className="mx-auto text-slate-700 mb-4" />
+            <h2 className="text-2xl font-bold text-slate-400">No games available</h2>
+            <p className="text-slate-500 mt-2">Check back later or ask an admin to add some!</p>
+          </div>
+        );
+      }
+
+      return (
+        <div>
+          <h2 className="text-2xl font-bold text-white mb-6 flex items-center gap-2">
+            <Play className="text-emerald-500" /> Game Hub
+          </h2>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-2 xl:grid-cols-3 gap-6">
+            {games.map(game => (
+              <div 
+                key={game.id} 
+                onClick={() => onPlay(game)}
+                className="group bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden hover:border-emerald-500/50 hover:shadow-[0_0_20px_rgba(16,185,129,0.15)] transition-all cursor-pointer flex flex-col"
+              >
+                <div className="h-40 bg-slate-800 relative flex items-center justify-center overflow-hidden">
+                  {game.thumbnail ? (
+                    <img src={game.thumbnail} alt={game.title} className="w-full h-full object-cover opacity-80 group-hover:opacity-100 transition-opacity" />
+                  ) : (
+                    <Gamepad2 size={48} className="text-slate-700 group-hover:scale-110 transition-transform duration-500" />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-t from-slate-900 via-transparent to-transparent opacity-80"></div>
+                  
+                  <div className="absolute top-3 right-3 bg-slate-900/80 backdrop-blur-sm px-2 py-1 rounded text-xs font-medium text-slate-300 flex items-center gap-1 border border-slate-700">
+                    {game.type === 'embed' ? <Play size={12} className="text-emerald-400" /> : <ExternalLink size={12} className="text-blue-400" />}
+                    {game.type === 'embed' ? 'Embed' : 'Link'}
+                  </div>
+                </div>
+                <div className="p-4 flex-1 flex flex-col">
+                  <h3 className="text-lg font-bold text-white mb-1 group-hover:text-emerald-400 transition-colors">{game.title}</h3>
+                  <p className="text-sm text-slate-500 truncate mb-4">{game.url}</p>
+                  <div className="mt-auto">
+                     <button className="w-full py-2 bg-slate-800 group-hover:bg-emerald-500 group-hover:text-white text-slate-300 font-medium rounded-lg transition-colors flex items-center justify-center gap-2">
+                        {game.type === 'embed' ? 'Play Now' : 'Open Link'}
+                     </button>
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    function AdminDashboard({ games, users, currentUserProfile, isCreator }) {
+      const [activeTab, setActiveTab] = useState('games');
+
+      return (
+        <div className="bg-slate-900 rounded-2xl border border-slate-800 overflow-hidden flex flex-col md:flex-row min-h-[70vh]">
+          <div className="w-full md:w-64 bg-slate-950 border-r border-slate-800 p-4 space-y-2">
+            <h2 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-4 px-3 flex items-center gap-2">
+              {isCreator ? <KeyRound size={12} className="text-purple-500" /> : <Shield size={12} className="text-emerald-500" />}
+              {isCreator ? 'Creator Panel' : 'Admin Panel'}
+            </h2>
+            <button 
+              onClick={() => setActiveTab('games')}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-left transition-colors ${
+                activeTab === 'games' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'text-slate-400 hover:bg-slate-800'
+              }`}
+            >
+              <LayoutDashboard size={20} />
+              <span className="font-medium">Manage Games</span>
+            </button>
+            <button 
+              onClick={() => setActiveTab('users')}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-left transition-colors ${
+                activeTab === 'users' ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'text-slate-400 hover:bg-slate-800'
+              }`}
+            >
+              <Users size={20} />
+              <span className="font-medium">Manage Users</span>
+            </button>
+          </div>
+          <div className="flex-1 p-6">
+            {activeTab === 'games' && <AdminGamesManager games={games} />}
+            {activeTab === 'users' && <AdminUsersManager users={users} currentUserProfile={currentUserProfile} isCreator={isCreator} />}
+          </div>
+        </div>
+      );
+    }
+
+    function AdminGamesManager({ games }) {
+      const [newGame, setNewGame] = useState({ title: '', url: '', type: 'embed', thumbnail: '' });
+      const [isSubmitting, setIsSubmitting] = useState(false);
+      const [error, setError] = useState('');
+
+      const handleAddGame = async (e) => {
+        e.preventDefault();
+        if (!newGame.title || !newGame.url) {
+          setError('Title and URL are required.');
+          return;
+        }
+        setIsSubmitting(true);
+        setError('');
+        try {
+          const id = crypto.randomUUID();
+          await setDoc(getGameDoc(id), { ...newGame, createdAt: Date.now() });
+          setNewGame({ title: '', url: '', type: 'embed', thumbnail: '' });
+        } catch (err) {
+          console.error(err);
+          setError('Failed to add game.');
+        } finally {
+          setIsSubmitting(false);
+        }
+      };
+
+      const handleDelete = async (id) => {
+        try { await deleteDoc(getGameDoc(id)); } 
+        catch (err) { console.error(err); }
+      };
+
+      return (
+        <div className="space-y-8">
+          <div className="bg-slate-950 p-6 rounded-xl border border-slate-800">
+            <h3 className="text-lg font-bold text-white mb-4 flex items-center gap-2">
+              <Plus size={20} className="text-emerald-500" /> Add New Game/Link
+            </h3>
+            <form onSubmit={handleAddGame} className="space-y-4">
+              {error && (
+                <div className="bg-red-500/10 border border-red-500/50 text-red-400 p-3 rounded-lg text-sm flex items-center gap-2">
+                  <AlertTriangle size={16} /> {error}
+                </div>
+              )}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-400 uppercase">Title</label>
+                  <input type="text" value={newGame.title} onChange={e => setNewGame({...newGame, title: e.target.value})} placeholder="e.g., Retro Tetris" className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-400 uppercase">URL / Link</label>
+                  <input type="url" value={newGame.url} onChange={e => setNewGame({...newGame, url: e.target.value})} placeholder="https://..." className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-400 uppercase">Thumbnail URL (Optional)</label>
+                  <input type="url" value={newGame.thumbnail} onChange={e => setNewGame({...newGame, thumbnail: e.target.value})} placeholder="https://..." className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-400 uppercase">Display Type</label>
+                  <select value={newGame.type} onChange={e => setNewGame({...newGame, type: e.target.value})} className="w-full bg-slate-900 border border-slate-700 rounded-lg px-4 py-2 text-white focus:outline-none focus:border-emerald-500 appearance-none">
+                    <option value="embed">Embed (Play on site in iframe)</option>
+                    <option value="link">Link (Open in new tab)</option>
+                  </select>
+                </div>
+              </div>
+              <button type="submit" disabled={isSubmitting} className="bg-emerald-600 hover:bg-emerald-500 text-white px-6 py-2 rounded-lg font-medium transition-colors disabled:opacity-50">
+                {isSubmitting ? 'Adding...' : 'Add to Portal'}
+              </button>
+            </form>
+          </div>
+
+          <div>
+            <h3 className="text-lg font-bold text-white mb-4">Current Directory ({games.length})</h3>
+            <div className="overflow-x-auto rounded-xl border border-slate-800">
+              <table className="w-full text-left text-sm whitespace-nowrap">
+                <thead className="bg-slate-950 border-b border-slate-800 text-slate-400">
+                  <tr>
+                    <th className="px-4 py-3 font-medium">Title</th>
+                    <th className="px-4 py-3 font-medium">Type</th>
+                    <th className="px-4 py-3 font-medium">URL</th>
+                    <th className="px-4 py-3 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/50">
+                  {games.length === 0 ? (
+                    <tr>
+                      <td colSpan="4" className="px-4 py-8 text-center text-slate-500">No games added yet.</td>
+                    </tr>
+                  ) : (
+                    games.map(game => (
+                      <tr key={game.id} className="hover:bg-slate-800/30 transition-colors">
+                        <td className="px-4 py-3 font-medium text-slate-200">{game.title}</td>
+                        <td className="px-4 py-3">
+                          <span className={`px-2 py-1 rounded-md text-xs font-medium ${game.type === 'embed' ? 'bg-emerald-500/10 text-emerald-400' : 'bg-blue-500/10 text-blue-400'}`}>
+                            {game.type}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-slate-500 font-mono text-xs max-w-[200px] truncate">{game.url}</td>
+                        <td className="px-4 py-3 text-right">
+                          <button onClick={() => handleDelete(game.id)} className="text-red-400 hover:text-red-300 hover:bg-red-400/10 p-2 rounded transition-colors inline-flex items-center" title="Delete Game">
+                            <Trash2 size={16} />
+                          </button>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    function AdminUsersManager({ users, currentUserProfile, isCreator }) {
+      const toggleBan = async (user) => {
+        if (user.id === currentUserProfile.id || user.role === 'creator') return; 
+        try { await setDoc(getUserDoc(user.id), { isBanned: !user.isBanned }, { merge: true }); } 
+        catch (err) { console.error(err); }
+      };
+
+      const toggleRole = async (user) => {
+        if (!isCreator || user.id === currentUserProfile.id || user.role === 'creator') return;
+        const newRole = user.role === 'admin' ? 'user' : 'admin';
+        try { await setDoc(getUserDoc(user.id), { role: newRole }, { merge: true }); } 
+        catch (err) { console.error(err); }
+      };
+
+      return (
+        <div>
+          <div className="flex items-center justify-between mb-6">
+            <h3 className="text-lg font-bold text-white">User Directory ({users.length})</h3>
+            <p className="text-sm text-slate-500">
+              {isCreator ? "You have full control." : "Admins can manage standard users."}
+            </p>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-800">
+            <table className="w-full text-left text-sm whitespace-nowrap">
+              <thead className="bg-slate-950 border-b border-slate-800 text-slate-400">
+                <tr>
+                  <th className="px-4 py-3 font-medium">Player</th>
+                  <th className="px-4 py-3 font-medium">Role</th>
+                  <th className="px-4 py-3 font-medium">Status</th>
+                  <th className="px-4 py-3 font-medium text-right">Administrative Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/50">
+                {users.map(u => {
+                  const isSelf = u.id === currentUserProfile.id;
+                  const isTargetCreator = u.role === 'creator';
+                  
+                  const canBan = !isSelf && !isTargetCreator && (isCreator || u.role === 'user');
+                  const canChangeRole = isCreator && !isSelf && !isTargetCreator;
+
+                  return (
+                    <tr key={u.id} className={`transition-colors ${u.isBanned ? 'bg-red-950/10' : 'hover:bg-slate-800/30'}`}>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-col">
+                          <span className="font-bold text-slate-200">
+                            {u.displayName || 'Anonymous'} {isSelf && <span className="text-emerald-500 text-xs ml-1">(You)</span>}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-500">{u.id}</span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className={`px-2 py-1 rounded-md text-xs font-bold ${
+                          u.role === 'creator' ? 'bg-purple-500/20 text-purple-400 border border-purple-500/30' : 
+                          u.role === 'admin' ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30' : 
+                          'bg-slate-800 text-slate-400'
+                        }`}>
+                          {u.role.toUpperCase()}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        {u.isBanned ? (
+                          <span className="flex items-center gap-1 text-red-400 text-xs font-bold">
+                            <ShieldAlert size={14} /> BANNED
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1 text-emerald-400 text-xs font-bold">
+                            <ShieldCheck size={14} /> ACTIVE
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right space-x-2">
+                        {isCreator && (
+                          <button
+                            onClick={() => toggleRole(u)}
+                            disabled={!canChangeRole}
+                            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                              !canChangeRole ? 'opacity-30 cursor-not-allowed bg-slate-800 text-slate-500' : 
+                              u.role === 'admin' ? 'bg-slate-800 hover:bg-slate-700 text-slate-300' : 'bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400'
+                            }`}
+                          >
+                            {u.role === 'admin' ? 'Revoke Admin' : 'Make Admin'}
+                          </button>
+                        )}
+
+                        <button
+                          onClick={() => toggleBan(u)}
+                          disabled={!canBan}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                            !canBan ? 'opacity-30 cursor-not-allowed bg-slate-800 text-slate-500' :
+                            u.isBanned ? 'bg-slate-800 hover:bg-slate-700 text-slate-300' : 'bg-red-500/10 hover:bg-red-500/20 text-red-400'
+                          }`}
+                        >
+                          {u.isBanned ? 'Unban User' : 'Ban User'}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      );
+    }
+
+    const root = createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
